@@ -64,6 +64,11 @@
   .step .n { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: 7px; background: var(--accent-soft); color: var(--accent); font: 700 12px/1 var(--font); margin-bottom: 8px; }
   .step .t { font: 650 13px/1.3 var(--font); }
   .step .d { font-size: 12px; color: var(--text-muted); margin-top: 4px; }
+  .step.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent), var(--shadow-card); }
+  .step.active .n { background: var(--accent); color: #fff; }
+  .step.done { border-color: #bbf7d0; }
+  .step.done .n { background: var(--success); color: #fff; }
+  .step.done .t { color: var(--success); }
 
   .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; align-items: start; }
   .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-xl); padding: 26px; box-shadow: var(--shadow-card); }
@@ -96,10 +101,7 @@
   .check { display: flex; align-items: flex-start; gap: 9px; font-size: 12.5px; color: var(--text-secondary); margin-bottom: 18px; cursor: pointer; }
   .check input { margin-top: 2px; width: 16px; height: 16px; accent-color: var(--danger); flex: 0 0 auto; }
 
-  .busy { display: none; margin-top: 22px; padding: 14px 18px; border-radius: var(--radius-md); background: var(--accent-soft); color: var(--accent); font-size: 13px; font-weight: 600; }
-  .busy.show { display: block; }
-
-  /* 导出进度 */
+  /* 导出 / 迁入进度（同一套组件，分别在各自卡片内展示） */
   .progress { display: none; margin-top: 20px; padding: 18px 20px; border-radius: var(--radius-lg); border: 1px solid var(--border); background: var(--surface); box-shadow: var(--shadow-card); }
   .progress.show { display: block; }
   .progress .phead { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
@@ -184,21 +186,21 @@
     <p>换服务器时不再需要手工搬运整个目录：老服务器一键导出全部运行时数据，新服务器只需 <code>git clone</code> 项目代码，再在这里上传迁移包即可完整接管。</p>
   </section>
 
-  <section class="steps">
-    <div class="step">
+  <section class="steps" id="steps">
+    <div class="step active" data-step="1">
       <div class="n">1</div>
       <div class="t">老服务器 · 导出</div>
-      <div class="d">建议在夜间低峰操作，导出期间避免写入</div>
+      <div class="d">在旧服务器打开 /migrate，夜间低峰一键打包下载</div>
     </div>
-    <div class="step">
+    <div class="step" data-step="2">
       <div class="n">2</div>
       <div class="t">新服务器 · 拉取源码</div>
-      <div class="d">git clone 后 npm install，代码与静态资源随仓库同步</div>
+      <div class="d">git clone + npm install，代码与静态资源随仓库同步</div>
     </div>
-    <div class="step">
+    <div class="step" data-step="3">
       <div class="n">3</div>
-      <div class="t">新服务器 · 导入</div>
-      <div class="d">上传 zip，自动备份后整包覆盖，重启服务生效</div>
+      <div class="t">新服务器 · 迁入</div>
+      <div class="d">上传 zip，自动备份后覆盖，最后重启服务生效</div>
     </div>
   </section>
 
@@ -257,6 +259,19 @@
         </label>
         <button class="btn danger" id="btnImport" type="submit" disabled>上传并迁入</button>
       </form>
+      <div class="progress" id="importProgress">
+        <div class="phead">
+          <span class="pphase" id="impPhase">正在准备…</span>
+          <span class="pct" id="impPct">0%</span>
+        </div>
+        <div class="ptrack"><div class="pfill" id="impFill"></div></div>
+        <div class="pmeta">
+          <span id="impFiles">文件 0 / 0</span>
+          <span id="impBytes">0 B / 0 B</span>
+        </div>
+        <div class="pcur" id="impCur"></div>
+        <div class="hint">上传为浏览器直传；上传完成后服务端在后台校验、备份并覆盖写入，可暂时离开页面，回来会继续显示进度。</div>
+      </div>
     </div>
   </section>
 
@@ -274,7 +289,6 @@
     <p class="note">备份包含全部密钥与证书，建议定期下载归档；导入前备份由服务端自动轮转，页面只提供查看与下载。</p>
   </section>
 
-  <div class="busy" id="busy">正在处理，请勿关闭页面…</div>
   <div class="result" id="result">
     <h3 id="resultTitle"></h3>
     <div class="msg" id="resultMsg"></div>
@@ -296,7 +310,6 @@
   var btnImport = $('btnImport');
   var fileInput = $('fileInput');
   var confirmCheck = $('confirmCheck');
-  var busy = $('busy');
   var result = $('result');
 
   function fmtSize(n) {
@@ -307,11 +320,15 @@
     return (n / 1073741824).toFixed(2) + ' GB';
   }
 
-  function setBusy(text) {
-    busy.textContent = text;
-    busy.classList.add('show');
+  // 步骤条跟随实际操作变化：导出完成 → 第 1 步打勾、第 2 步高亮；迁入完成 → 第 3 步打勾
+  function setStepState(n, state) {
+    var el = document.querySelector('.step[data-step="' + n + '"]');
+    if (!el) return;
+    el.classList.remove('active', 'done');
+    if (state) el.classList.add(state);
+    var badge = el.querySelector('.n');
+    if (badge) badge.textContent = state === 'done' ? '✓' : String(n);
   }
-  function hideBusy() { busy.classList.remove('show'); }
 
   function showResult(kind, title, msg, details, tip, tipWarn) {
     result.className = 'result show ' + kind;
@@ -377,6 +394,8 @@
         setExportUI(j);
         if (j.status === 'done') {
           stopPolling();
+          setStepState(1, 'done');
+          setStepState(2, 'active');
           // 完成后走流式下载（浏览器直接接收，不再整包进内存）
           var a = document.createElement('a');
           a.href = '/api/migrate/export/download?jobId=' + encodeURIComponent(expJobId);
@@ -401,6 +420,7 @@
       .catch(function (e) {
         stopPolling();
         progress.classList.remove('show');
+        setStepState(1, 'active');
         showResult('err', '导出失败', e.message || String(e), [], '若为登录过期，请重新登录后台后重试。', true);
         resetExportUI();
       });
@@ -409,6 +429,7 @@
   btnExport.addEventListener('click', function () {
     btnExport.disabled = true;
     btnExport.textContent = '正在准备…';
+    setStepState(1, 'active');
     result.className = 'result';
     progress.classList.add('show');
     setExportUI({ phaseText: '正在准备…', percent: 0, filesDone: 0, filesTotal: 0, doneBytes: 0, bytesTotal: 0, current: '' });
@@ -428,6 +449,7 @@
       .catch(function (e) {
         stopPolling();
         progress.classList.remove('show');
+        setStepState(1, 'active');
         showResult('err', '导出失败', e.message || String(e), [], '若为登录过期，请重新登录后台后重试。', true);
         resetExportUI();
       });
@@ -445,56 +467,185 @@
     }).catch(function () {});
   });
 
+  // ---------- 异步迁入：上传用 XHR 真实进度，提交后由后台 job 驱动卡片内进度条 ----------
+  var importProgress = $('importProgress');
+  var impPhase = $('impPhase'), impPct = $('impPct'), impFill = $('impFill');
+  var impFiles = $('impFiles'), impBytes = $('impBytes'), impCur = $('impCur');
+  var IMP_STORAGE_KEY = 'starclick.migrate.importJobId';
+  var impJobId = null;
+  var impPollTimer = null;
+  var impPolling = false;
+
   function refreshImportBtn() {
-    btnImport.disabled = !(fileInput.files.length > 0 && confirmCheck.checked);
+    btnImport.disabled = !!impJobId || !(fileInput.files.length > 0 && confirmCheck.checked);
   }
   fileInput.addEventListener('change', refreshImportBtn);
   confirmCheck.addEventListener('change', refreshImportBtn);
 
-  $('importForm').addEventListener('submit', function (e) {
-    e.preventDefault();
-    if (btnImport.disabled) return;
-    var fd = new FormData();
-    fd.append('file', fileInput.files[0]);
-    btnImport.disabled = true;
-    btnImport.textContent = '正在迁入…';
-    confirmCheck.disabled = true;
-    setBusy('正在校验迁移包、备份本机现状并覆盖写入，请勿关闭页面或重启服务…');
+  function setImportUI(j, shownPct) {
+    impPhase.textContent = j.phaseText || '正在处理…';
+    impPct.textContent = (shownPct || 0) + '%';
+    impFill.style.width = (shownPct || 0) + '%';
+    impFill.classList.toggle('done', j.status === 'done');
+    impFiles.textContent = '文件 ' + (j.filesDone || 0) + ' / ' + (j.filesTotal || 0);
+    impBytes.textContent = fmtSize(j.doneBytes) + ' / ' + fmtSize(j.bytesTotal);
+    impCur.textContent = j.current || '';
+  }
 
-    fetch('/api/migrate/import', { method: 'POST', credentials: 'same-origin', body: fd })
+  function resetImportUI() {
+    btnImport.disabled = false;
+    btnImport.textContent = '上传并迁入';
+    confirmCheck.disabled = false;
+    refreshImportBtn();
+  }
+
+  function stopImportPolling() {
+    if (impPollTimer) { clearTimeout(impPollTimer); impPollTimer = null; }
+    impPolling = false;
+  }
+
+  function finishImport(r) {
+    var sec = r.sections || {};
+    var details = [
+      ['包生成时间', r.packageCreatedAt || '—'],
+      ['写入文件数', (r.files || 0) + ' 个 / ' + (r.dirs || 0) + ' 个目录'],
+      ['写入数据量', fmtSize(r.bytes)],
+      ['分区明细', 'data ' + (sec.data || 0) + ' · updates ' + (sec.updates || 0) + ' · 自定义表情 ' + (sec.emojiCustom || 0) + ' · .env ' + (sec.env || 0)],
+      ['导入前备份', r.backup && r.backup.relPath ? r.backup.relPath + '（' + fmtSize(r.backup.bytes) + '）' : '—'],
+      ['耗时', ((r.elapsedMs || 0) / 1000).toFixed(1) + ' 秒']
+    ];
+    if (r.skipped && r.skipped.length) {
+      details.push(['占用跳过', r.skipped.length + ' 项：' + r.skipped.slice(0, 5).join('、') + (r.skipped.length > 5 ? ' …' : '')]);
+    }
+    showResult('ok', '迁入完成', '本机数据已按老服务器迁移包完整覆盖。', details,
+      '最后一步：请重启服务端进程以刷新全部运行时状态；重启后使用老服务器的后台账号密码重新登录。' +
+      (r.skipped && r.skipped.length ? ' 有文件被进程占用未能删除，重启后会以新数据为准。' : ''), false);
+    setStepState(3, 'done');
+    loadBackups();
+  }
+
+  function failImport(msg) {
+    showResult('err', '迁入失败', msg || '未知错误', [],
+      '导入前已自动备份到 backups/，可从下方「服务端留存包」下载恢复；若为登录过期，请重新登录后台后重试。', true);
+    setStepState(1, 'done');
+    setStepState(2, 'done');
+    setStepState(3, 'active');
+  }
+
+  function pollImport() {
+    if (impPolling || !impJobId) return;
+    impPolling = true;
+    fetch('/api/migrate/import/progress?jobId=' + encodeURIComponent(impJobId), { credentials: 'same-origin' })
       .then(function (res) {
+        if (res.status === 404) return { expired: true };
         if (!res.ok) return readError(res).then(function (m) { throw new Error(m); });
         return res.json();
       })
       .then(function (r) {
-        var sec = r.sections || {};
-        var details = [
-          ['包生成时间', r.packageCreatedAt || '—'],
-          ['写入文件数', (r.files || 0) + ' 个 / ' + (r.dirs || 0) + ' 个目录'],
-          ['写入数据量', fmtSize(r.bytes)],
-          ['分区明细', 'data ' + (sec.data || 0) + ' · updates ' + (sec.updates || 0) + ' · 自定义表情 ' + (sec.emojiCustom || 0) + ' · .env ' + (sec.env || 0)],
-          ['导入前备份', r.backup && r.backup.relPath ? r.backup.relPath + '（' + fmtSize(r.backup.bytes) + '）' : '—'],
-          ['耗时', ((r.elapsedMs || 0) / 1000).toFixed(1) + ' 秒']
-        ];
-        if (r.skipped && r.skipped.length) {
-          details.push(['占用跳过', r.skipped.length + ' 项：' + r.skipped.slice(0, 5).join('、') + (r.skipped.length > 5 ? ' …' : '')]);
+        if (r.expired) {
+          stopImportPolling();
+          impJobId = null;
+          try { sessionStorage.removeItem(IMP_STORAGE_KEY); } catch (e) { /* 忽略 */ }
+          importProgress.classList.remove('show');
+          failImport('导入任务不存在或已过期（服务可能已重启）。若重启发生在导入过程中，数据可能处于中间状态，请先检查 backups/ 中的备份再决定是否重新上传。');
+          resetImportUI();
+          return;
         }
-        showResult('ok', '迁入完成', '本机数据已按老服务器迁移包完整覆盖。', details,
-          '请重启服务端进程以刷新全部运行时状态；重启后请使用老服务器的后台账号密码重新登录。' +
-          (r.skipped && r.skipped.length ? ' 有文件被进程占用未能删除，重启后会以新数据为准。' : ''), false);
-        loadBackups();
+        var j = r.job || {};
+        // 上传占前 15%，服务端任务占后 85%；后端阶段按字节加权，大 APK 不会造成进度跳变
+        setImportUI(j, 15 + Math.round((j.percent || 0) * 0.85));
+        if (j.status === 'done') {
+          stopImportPolling();
+          impJobId = null;
+          try { sessionStorage.removeItem(IMP_STORAGE_KEY); } catch (e) { /* 忽略 */ }
+          finishImport(j.result || {});
+          resetImportUI();
+          return;
+        }
+        if (j.status === 'error') {
+          stopImportPolling();
+          impJobId = null;
+          try { sessionStorage.removeItem(IMP_STORAGE_KEY); } catch (e) { /* 忽略 */ }
+          failImport(j.error || '迁入失败');
+          resetImportUI();
+          return;
+        }
+        impPolling = false;
+        impPollTimer = setTimeout(pollImport, 700);
       })
-      .catch(function (err) {
-        showResult('err', '迁入失败', err.message || String(err), [],
-          '原有数据未被破坏（导入前已自动备份到 backups/）。若为登录过期，请重新登录后台后重试。', true);
-      })
-      .then(function () {
-        confirmCheck.disabled = false;
-        btnImport.textContent = '上传并迁入';
-        refreshImportBtn();
-        hideBusy();
+      .catch(function (e) {
+        stopImportPolling();
+        impJobId = null;
+        try { sessionStorage.removeItem(IMP_STORAGE_KEY); } catch (e2) { /* 忽略 */ }
+        importProgress.classList.remove('show');
+        failImport(e.message || String(e));
+        resetImportUI();
       });
+  }
+
+  function beginImportPolling(jobId) {
+    impJobId = jobId;
+    btnImport.textContent = '迁入进行中…';
+    try { sessionStorage.setItem(IMP_STORAGE_KEY, jobId); } catch (e) { /* 忽略 */ }
+    setStepState(1, 'done');
+    setStepState(2, 'done');
+    setStepState(3, 'active');
+    result.className = 'result';
+    importProgress.classList.add('show');
+    stopImportPolling();
+    pollImport();
+  }
+
+  $('importForm').addEventListener('submit', function (e) {
+    e.preventDefault();
+    if (btnImport.disabled || !fileInput.files.length || !confirmCheck.checked) return;
+    var fd = new FormData();
+    fd.append('file', fileInput.files[0]);
+    btnImport.disabled = true;
+    btnImport.textContent = '正在上传…';
+    confirmCheck.disabled = true;
+    result.className = 'result';
+    importProgress.classList.add('show');
+    setStepState(1, 'done');
+    setStepState(2, 'done');
+    setStepState(3, 'active');
+    setImportUI({ phaseText: '正在上传迁移包…', filesDone: 0, filesTotal: 0, doneBytes: 0, bytesTotal: 0, current: '' }, 0);
+
+    var xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/migrate/import', true);
+    xhr.withCredentials = true;
+    xhr.upload.onprogress = function (ev) {
+      if (!ev.lengthComputable) return;
+      setImportUI({
+        phaseText: '正在上传迁移包…', filesDone: 0, filesTotal: 0,
+        doneBytes: ev.loaded, bytesTotal: ev.total, current: ''
+      }, Math.min(15, Math.round(ev.loaded / ev.total * 15)));
+    };
+    xhr.onload = function () {
+      var body;
+      try { body = JSON.parse(xhr.responseText || '{}'); }
+      catch (_) { body = {}; }
+      if (xhr.status < 200 || xhr.status >= 300 || !body.success || !body.jobId) {
+        importProgress.classList.remove('show');
+        failImport(body.error || ('HTTP ' + xhr.status));
+        resetImportUI();
+        return;
+      }
+      beginImportPolling(body.jobId);
+    };
+    xhr.onerror = function () {
+      importProgress.classList.remove('show');
+      failImport('上传失败，请检查网络后重试');
+      resetImportUI();
+    };
+    xhr.send(fd);
   });
+
+  // 刷新/重开页面后恢复尚未结束的任务（仅保存 jobId，不保存包内容）
+  try {
+    var savedJob = sessionStorage.getItem(IMP_STORAGE_KEY);
+    if (savedJob) beginImportPolling(savedJob);
+  } catch (e) { /* 隐私模式下 sessionStorage 不可用，忽略 */ }
   // ---------- 服务端留存包：列表 / 下载 / 删除 / 清空 ----------
   var backupsBody = $('backupsBody');
 

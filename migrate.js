@@ -747,6 +747,303 @@ function readBackup(rootDir, name) {
     return { name: path.basename(abs), buffer: fs.readFileSync(abs) };
 }
 
+// ==================== 异步导入任务（进度可观测 / 不阻塞事件循环） ====================
+// 旧的 importZipBuffer 在单个请求里同步跑完：整包 readFileSync + 旧式同步 buildExportZip 备份 +
+// 逐条 writeFileSync。GB 级数据下会占死 Node 单线程，页面既看不到进度也点不动。
+// 新流程：上传仍由 multer 流式落盘；落盘后创建 job 立即返回 jobId，后台异步执行：
+//   校验(0~5%) → 流式备份(5~25%) → 清场(25~35%) → 分批写入(35~95%) → 热重载(95~100%)。
+// 风险护栏：
+//   ① 全局同时只允许一个 running 导入任务，重复提交/多页面同时点一律拒绝；
+//   ② 备份成功且文件非空才允许清场，备份失败绝不碰现有数据；
+//   ③ 取消只在备份开始前生效，覆盖开始后拒绝取消，避免留下半套数据；
+//   ④ 写入失败自动从导入前备份回滚；⑤ 被占用文件跳过并计入摘要。
+const IMPORT_JOB_TTL_MS = 30 * 60 * 1000;
+const IMPORT_YIELD_EVERY = 12; // 每处理 12 个条目让出一次事件循环，保证进度接口可响应
+const importJobs = new Map();
+
+function yieldLoop() {
+    return new Promise((resolve) => setImmediate(resolve));
+}
+
+function setImportProgress(job, phase, phaseText, percent, current) {
+    job.phase = phase;
+    job.phaseText = phaseText;
+    // 单调不回退：失败/回滚阶段也保持已走过的进度，避免进度条倒退造成误解
+    job.percent = Math.max(job.percent || 0, Math.min(100, Math.round(percent)));
+    if (current !== undefined) job.current = current;
+}
+
+function pruneImportJobs() {
+    const now = Date.now();
+    for (const [id, j] of importJobs) {
+        if ((now - j.startTime) > IMPORT_JOB_TTL_MS && j.status !== 'running') importJobs.delete(id);
+    }
+}
+
+function hasRunningImport() {
+    for (const j of importJobs.values()) if (j.status === 'running') return true;
+    return false;
+}
+
+/** 发起异步导入；tmpPath 是 multer 已落盘的上传临时文件，成败都由本任务统一清理 */
+function startImportJob(options) {
+    const opts = options || {};
+    const rootDir = path.resolve(opts.rootDir || __dirname);
+    const tmpPath = path.resolve(opts.tmpPath || '');
+    // 任务未能启动时也要清掉本次上传的临时文件（server.js 侧另有同样处理，双保险）
+    const dropTmp = () => {
+        try { if (opts.tmpPath) fs.unlinkSync(tmpPath); } catch (_) { /* 忽略 */ }
+    };
+    pruneImportJobs();
+    // 护栏①：覆盖写入是全局互斥操作
+    if (hasRunningImport()) {
+        dropTmp();
+        throw new MigrateError('已有迁移任务正在进行，请等待当前任务结束后再试');
+    }
+    if (!opts.tmpPath || !path.isAbsolute(tmpPath) || !fs.existsSync(tmpPath)) {
+        dropTmp();
+        throw new MigrateError('上传文件不存在，请重新选择迁移包');
+    }
+    const job = {
+        id: newJobId(), rootDir, tmpPath,
+        status: 'running', phase: 'upload', phaseText: '正在读取迁移包…', percent: 0,
+        filesTotal: 0, filesDone: 0, bytesTotal: 0, doneBytes: 0,
+        current: '', error: null, cancelRequested: false,
+        result: null, onApplied: opts.onApplied,
+        startTime: Date.now(), finishedAt: 0
+    };
+    importJobs.set(job.id, job);
+    runImportJob(job).catch((e) => {
+        job.status = 'error';
+        job.error = (e && e.message) || String(e);
+        job.phaseText = '迁入失败';
+        job.finishedAt = Date.now();
+        console.error('[migrate] 导入任务失败:', e);
+    }).finally(() => {
+        try { fs.unlinkSync(job.tmpPath); } catch (_) { /* 忽略：崩溃残留由下次导入顺带清理 */ }
+    });
+    return job;
+}
+
+/** 等待流式备份任务结束；期间仍检查取消请求，避免取消后继续做无用备份 */
+function waitBackupJob(exportJob, importJob) {
+    return new Promise((resolve, reject) => {
+        const timer = setInterval(() => {
+            if (importJob.cancelRequested) {
+                clearInterval(timer);
+                reject(new MigrateError('导入已取消'));
+                return;
+            }
+            if (exportJob.status === 'done') { clearInterval(timer); resolve(); return; }
+            if (exportJob.status === 'error') {
+                clearInterval(timer);
+                reject(new MigrateError('备份打包失败：' + (exportJob.error || '未知错误')));
+            }
+        }, 80);
+    });
+}
+
+/** 逐项清空目录但保留目录本身（Windows 上被占用的文件跳过，不中断整体导入） */
+async function clearDirAsync(dir) {
+    const skipped = [];
+    try { await fsp.mkdir(dir, { recursive: true }); }
+    catch (e) { return skipped; }
+    let names = [];
+    try { names = await fsp.readdir(dir); } catch (e) { return skipped; }
+    for (const name of names) {
+        const abs = path.join(dir, name);
+        try {
+            const st = await fsp.lstat(abs);
+            if (st.isDirectory()) {
+                if (typeof fsp.rm === 'function') await fsp.rm(abs, { recursive: true, force: true });
+                else await fsp.rmdir(abs, { recursive: true });
+            } else {
+                await fsp.unlink(abs);
+            }
+        } catch (e) { skipped.push(name); }
+    }
+    await yieldLoop();
+    return skipped;
+}
+
+/**
+ * 按校验过的计划异步落盘：先清场再写入，每若干条目让出事件循环。
+ * job 为 null 时用于回滚（回滚不受取消标记影响）。
+ */
+async function applyPlanAsync(rootDir, plan, job, counts) {
+    const skipped = [];
+    for (let i = 0; i < SECTIONS.length; i++) {
+        const sec = SECTIONS[i];
+        if (job) {
+            setImportProgress(job, 'clear', '正在清理旧数据…', 25 + (i / SECTIONS.length) * 10, sec.dest || '.env*');
+            if (job.cancelRequested) throw new MigrateError('导入已取消');
+        }
+        if (sec.key === 'env') {
+            let names = [];
+            try { names = await fsp.readdir(rootDir); } catch (e) { /* 忽略 */ }
+            for (const name of names) {
+                if (!name.startsWith('.env') || name === '.env.example') continue;
+                const abs = path.join(rootDir, name);
+                try {
+                    const st = await fsp.lstat(abs);
+                    if (st.isFile()) await fsp.unlink(abs);
+                } catch (e) { skipped.push(name); }
+            }
+        } else {
+            const dir = path.resolve(rootDir, sec.dest);
+            for (const s of await clearDirAsync(dir)) skipped.push(`${sec.dest}/${s}`);
+        }
+    }
+
+    const bytesTotal = counts ? counts.bytes : 0;
+    let doneBytes = 0;
+    let doneCount = 0;
+    for (const item of plan) {
+        if (job && job.cancelRequested) throw new MigrateError('导入已取消');
+        if (item.isDir) {
+            await fsp.mkdir(item.dest, { recursive: true });
+        } else {
+            await fsp.mkdir(path.dirname(item.dest), { recursive: true });
+            // adm-zip 的 getData() 仍是一次性解压进内存（单文件上限 512MB），
+            // 但不同文件不会叠加；真正流式解压需换库，列为二期。
+            const data = item.entry.getData();
+            await fsp.writeFile(item.dest, data);
+            doneBytes += data.length;
+        }
+        doneCount++;
+        if (job) {
+            job.filesDone = doneCount;
+            job.doneBytes = doneBytes;
+            const pct = bytesTotal > 0
+                ? Math.min(95, 35 + (doneBytes / bytesTotal) * 60)
+                : 35 + Math.min(60, doneCount);
+            setImportProgress(job, 'write', '正在写入迁移数据…', pct, path.relative(rootDir, item.dest));
+        }
+        if (doneCount % IMPORT_YIELD_EVERY === 0) await yieldLoop();
+    }
+    return { skipped, doneBytes, doneCount };
+}
+
+async function rollbackFromBackup(rootDir, backupPath) {
+    const buffer = await fsp.readFile(backupPath);
+    const bz = new AdmZip(buffer);
+    const bp = validateEntries(rootDir, bz.getEntries());
+    await applyPlanAsync(rootDir, bp.plan, null, bp.counts);
+}
+
+async function runImportJob(job) {
+    const rootDir = job.rootDir;
+    // 1) 异步整包读入 + 全量校验（先校验后动磁盘的安全约定不变）
+    setImportProgress(job, 'validate', '正在校验迁移包…', 1, '');
+    await yieldLoop();
+    const buffer = await fsp.readFile(job.tmpPath);
+    let zip;
+    try { zip = new AdmZip(buffer); }
+    catch (e) { throw new MigrateError('不是有效的 zip 文件：' + (e && e.message)); }
+    const manifest = readManifest(zip);
+    const { plan, counts } = validateEntries(rootDir, zip.getEntries());
+    if (counts.files === 0 && counts.dirs === 0) throw new MigrateError('迁移包内没有任何数据文件');
+    job.filesTotal = counts.files + counts.dirs;
+    job.bytesTotal = counts.bytes;
+    if (job.cancelRequested) throw new MigrateError('导入已取消');
+    setImportProgress(job, 'validate', '校验通过，准备备份本机现状…', 5, '');
+    await yieldLoop();
+
+    // 2) 备份：与导出共用同一条异步流式打包实现，绝不走旧的同步 buildExportZip
+    //    护栏②：备份文件不存在或为空，立即中止，绝不进入清场。
+    setImportProgress(job, 'backup', '正在备份本机现状…', 5, '');
+    const backupJob = startExportJob({ rootDir, kind: 'backup' });
+    await waitBackupJob(backupJob, job);
+    if (!backupJob.tmpPath || !fs.existsSync(backupJob.tmpPath)) {
+        throw new MigrateError('备份文件未生成，已中止导入（现有数据未改动）');
+    }
+    const backupDir = path.join(rootDir, 'backups');
+    await fsp.mkdir(backupDir, { recursive: true });
+    const name = `migrate-before-import_${localStamp()}_${process.pid}.zip`;
+    const target = path.join(backupDir, name);
+    await fsp.rename(backupJob.tmpPath, target);
+    backupJob.tmpPath = null; // 已改名，避免导出任务清理时误删
+    const st = await fsp.stat(target);
+    if (!st.isFile() || st.size === 0) throw new MigrateError('备份文件为空，已中止导入（现有数据未改动）');
+    removeZipFiles(backupDir, name);
+    removeZipFiles(path.join(backupDir, '_uploads'), '', UPLOAD_RESIDUE_MIN_AGE_MS);
+    const backup = { name, relPath: `backups/${name}`, path: target, bytes: st.size };
+    setImportProgress(job, 'backup', '备份完成', 25, '');
+    await yieldLoop();
+
+    // 护栏③：从这里起不再接受取消，避免清场后停手留下半套数据
+    let skipped;
+    try {
+        const applied = await applyPlanAsync(rootDir, plan, job, counts);
+        skipped = applied.skipped;
+    } catch (e) {
+        let rollback = '自动回滚失败';
+        try {
+            setImportProgress(job, 'rollback', '写入失败，正在回滚…', job.percent, '正在从备份恢复');
+            await rollbackFromBackup(rootDir, backup.path);
+            rollback = '已自动回滚到导入前数据';
+        } catch (re) {
+            rollback = `自动回滚失败（${re && re.message}）`;
+        }
+        throw new MigrateError(`写入失败：${e && e.message}；${rollback}；备份包：${backup.relPath}`);
+    }
+
+    // 3) 热重载磁盘派生缓存（连接态不动；dotenv/TLS 等仍需重启生效）
+    setImportProgress(job, 'reload', '正在刷新内存缓存…', 95, '');
+    if (typeof job.onApplied === 'function') {
+        try { job.onApplied(); }
+        catch (e) { console.warn('[migrate] onApplied 回调失败:', e && e.message); }
+    }
+
+    const result = {
+        success: true,
+        files: counts.files,
+        dirs: counts.dirs,
+        bytes: counts.bytes,
+        sections: counts.sections,
+        packageCreatedAt: manifest.createdAtLocal || manifest.createdAt || '',
+        packageKind: manifest.kind || '',
+        backup: { name: backup.name, relPath: backup.relPath, bytes: backup.bytes },
+        skipped,
+        elapsedMs: Date.now() - job.startTime,
+        needRestart: true,
+        message: '数据已按老服务器迁移包完整覆盖，请重启服务以刷新全部运行时状态。'
+    };
+    job.result = result;
+    job.status = 'done';
+    job.phase = 'done';
+    job.phaseText = '迁入完成';
+    job.percent = 100;
+    job.current = '';
+    job.finishedAt = Date.now();
+    console.log(`[migrate] 导入完成 files=${result.files} bytes=${result.bytes} backup=${result.backup.relPath} elapsed=${result.elapsedMs}ms`);
+}
+
+/** 供页面轮询的导入进度快照（纯数据，不含 buffer / 路径等内部字段） */
+function getImportJob(jobId) {
+    const job = importJobs.get(String(jobId || ''));
+    if (!job) return null;
+    return {
+        jobId: job.id, status: job.status, phase: job.phase, phaseText: job.phaseText,
+        percent: job.percent, filesTotal: job.filesTotal, filesDone: job.filesDone,
+        bytesTotal: job.bytesTotal, doneBytes: job.doneBytes,
+        current: job.current, error: job.error, skipped: job.skipped, result: job.result,
+        startedAt: job.startTime, finishedAt: job.finishedAt,
+        elapsedMs: (job.finishedAt || Date.now()) - job.startTime
+    };
+}
+
+/** 只允许在备份开始前取消；已进入备份/覆盖阶段一律拒绝，防止留下半套数据 */
+function cancelImportJob(jobId) {
+    const job = importJobs.get(String(jobId || ''));
+    if (!job || job.status !== 'running') return { ok: false, reason: '任务不存在或已结束' };
+    if (job.phase !== 'upload' && job.phase !== 'validate') {
+        return { ok: false, reason: '已开始备份或覆盖写入，无法中途取消，请等待任务结束' };
+    }
+    job.cancelRequested = true;
+    return { ok: true };
+}
+
 module.exports = {
     FORMAT,
     FORMAT_VERSION,
@@ -758,6 +1055,9 @@ module.exports = {
     cancelExportJob,
     readExportResult,
     importZipBuffer,
+    startImportJob,
+    getImportJob,
+    cancelImportJob,
     listBackups,
     readBackup,
     formatBytes,

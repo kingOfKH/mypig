@@ -3147,15 +3147,17 @@ app.get('/api/migrate/export/download', requirePageAuthJson, (req, res) => {
     rs.pipe(res);
 });
 
+// 导入改为异步任务：上传仍流式落临时盘，落盘后立即返回 jobId；后台执行校验/备份/覆盖，
+// 页面轮询进度。旧的同步 importZipBuffer 会占死 Node 单线程，期间所有页面无响应。
 app.post('/api/migrate/import', requirePageAuthJson, migrateUpload.single('file'), (req, res) => {
     const tmp = req.file && req.file.path;
     try {
         if (!tmp || !fs.existsSync(tmp)) {
             return res.status(400).json({ success: false, error: '请选择 .zip 迁移包' });
         }
-        const result = migrate.importZipBuffer({
+        const job = migrate.startImportJob({
             rootDir: __dirname,
-            buffer: fs.readFileSync(tmp),
+            tmpPath: tmp,
             onApplied: () => {
                 // 覆盖导入后热重载「磁盘派生缓存」，避免旧内存快照被写回新数据。
                 // 连接态（online/sessions）保持不动；dotenv、TLS 证书等启动时读取的状态仍需重启生效。
@@ -3166,13 +3168,30 @@ app.post('/api/migrate/import', requirePageAuthJson, migrateUpload.single('file'
                 try { remoteAssist.broadcastEmojiCatalogUpdate(); } catch (e) { /* 忽略 */ }
             }
         });
-        console.log(`[migrate] 导入完成 files=${result.files} bytes=${result.bytes} backup=${result.backup.relPath}`);
-        res.json(result);
+        res.json({ success: true, jobId: job.id, message: '迁移任务已在后台启动，请轮询进度' });
     } catch (e) {
-        console.error('[migrate] 导入失败:', e);
-        res.status(e.status || 500).json({ success: false, error: e.message || '导入失败' });
-    } finally {
-        if (tmp) { try { fs.unlinkSync(tmp); } catch (e) { /* 忽略 */ } }
+        // 护栏：任务未能启动（例如已有任务在跑）时必须删掉本次上传的临时文件，避免备份目录残留
+        if (tmp) { try { fs.unlinkSync(tmp); } catch (_) { /* 忽略 */ } }
+        console.error('[migrate] 发起导入失败:', e);
+        res.status(e.status || 500).json({ success: false, error: e.message || '发起导入失败' });
+    }
+});
+
+app.get('/api/migrate/import/progress', requirePageAuthJson, (req, res) => {
+    try {
+        const job = migrate.getImportJob(req.query.jobId);
+        if (!job) return res.status(404).json({ success: false, error: '导入任务不存在或已过期' });
+        res.json({ success: true, job });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message || '查询进度失败' });
+    }
+});
+
+app.post('/api/migrate/import/cancel', requirePageAuthJson, (req, res) => {
+    try {
+        res.json(migrate.cancelImportJob(req.body && req.body.jobId));
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message || '取消失败' });
     }
 });
 
@@ -3337,6 +3356,11 @@ app.use((req, res) => {
 
 app.use((err, req, res, next) => {
     if (res.headersSent) return next(err);
+    // 护栏：迁移包上传在 multer 阶段就失败（超限 / 非法表单）时，清掉已落盘的临时文件，
+    // 避免 backups/_uploads 持续堆积；正常失败路径由 import job 或路由自行清理。
+    if (String(req.originalUrl || '').indexOf('/api/migrate/import') === 0 && req.file && req.file.path) {
+        try { fs.unlinkSync(req.file.path); } catch (_) { /* 忽略 */ }
+    }
     // multer 限制类错误：换算成中文可读原因，避免前端只收到「服务器内部错误」
     let status = err.status || 500;
     let reason = err.message || '未知错误';

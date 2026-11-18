@@ -274,14 +274,14 @@ function pushNotice(deviceId, type, delta) {
 // 2026-11-01 定价：纯渐变款 5 积分；矢量装饰款统一 10 积分。
 const SKIN_CATALOG = {
     // 5 积分档（2026-11-05：sunset / milk 已调至 10 积分档，见下方）
-    peach: 5, mint: 5, matcha: 5,
-    rose: 5, blackgold: 5,
+    blackgold: 5,
     // 矢量装饰款：统一 10 积分（2026-11-01 调价，原 15/20/25）
     // 2026-11-05：落日公路 sunset / 乌龙奶盖 milk 由 5 统一调整为 10（与客户端 BubbleSkins.all 同步）
     sunset: 10, milk: 10,
     // 2026-11-02：starry / neon / marble / dots 视觉不达标下架，id 不复用（客户端 BubbleSkins 同步移除）
     // 2026-11-03：galaxy（星河夜航）视觉不达标下架，id 不复用（客户端 BubbleSkins 同步移除）
     // 2026-11-06：sakura（樱花信笺 / 盛夏樱花）视觉不达标，用户明确下架删除，id 不复用（客户端 BubbleSkins 同步移除）
+    // 2026-11-18：peach / mint / matcha / rose 四款纯渐变皮肤下架，id 不复用（客户端 BubbleSkins 同步移除）
     cloud: 10, honey: 10,
     // 2026-11-01 新增：粉色猪猪（角落猪脸 + 🐽 猪鼻）、热乎粑粑（恶搞款）
     pig: 10, poop: 10,

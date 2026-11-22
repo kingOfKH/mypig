@@ -1190,17 +1190,17 @@ app.post('/api/chat/image/recycle', express.json({ limit: '1mb' }), (req, res) =
     }
 });
 
-// 过期清理：**默认关闭**（家庭/小团队自托管场景，图片量极小，长期保留远比自动删除有价值）。
-// 需要自动清理时用环境变量开启（单位天，<=0 或留空 = 永不清理）：
-//   CHAT_IMAGE_TTL_DAYS         普通聊天图，默认 0（永不清理）
+// 过期清理：普通聊天图**强制永久保留**（2026-11-20）。
+// 此前 CHAT_IMAGE_TTL_DAYS 可由环境变量覆盖，部署侧注入 30 导致普通聊天图满一个月被自动删除；
+// 现在不再读取该变量，彻底关闭普通聊天图的自动清理，需清理时用后台资产管理页手动删除。
+// 其它目录仍可用环境变量开启自动清理（单位天，<=0 或留空 = 永不清理）：
 //   CHAT_IMAGE_RECYCLE_TTL_DAYS 闪照回收站，默认 90 天（闪照语义是「阅后即焚」，源文件最终应消失）
-// 无论是否开启自动清理，后台资产管理页都提供即时删除入口（/api/admin/assets/delete）作人工兜底。
 function chatTtlDaysToMs(envVal, defDays) {
     const raw = (envVal === undefined || envVal === '') ? String(defDays) : envVal;
     const n = parseInt(raw, 10);
     return Number.isFinite(n) && n > 0 ? n * 24 * 3600 * 1000 : 0;   // 0 = 永不清理
 }
-const CHAT_IMAGE_TTL_MS = chatTtlDaysToMs(process.env.CHAT_IMAGE_TTL_DAYS, 0);
+const CHAT_IMAGE_TTL_MS = 0;
 const CHAT_IMAGE_RECYCLE_TTL_MS = chatTtlDaysToMs(process.env.CHAT_IMAGE_RECYCLE_TTL_DAYS, 90);
 // 远程快照（截图/拍照）默认 1 天自动清理；被「持久化保存」(.meta 标记) 的快照跳过清理
 const SNAPSHOT_TTL_MS = chatTtlDaysToMs(process.env.SNAPSHOT_TTL_DAYS, 1);
@@ -1223,7 +1223,10 @@ function cleanupOldFiles(dir, ttlMs) {
             if (ent.isDirectory()) { walk(p); continue; }
             try {
                 const st = fs.statSync(p);
-                if (now - st.mtimeMs > ttlMs) fs.unlinkSync(p);
+                if (now - st.mtimeMs > ttlMs) {
+                    console.log(`[cleanup] 自动删除过期文件: ${p} (${Math.round((now - st.mtimeMs) / 86400000)} 天, TTL ${Math.round(ttlMs / 86400000)} 天)`);
+                    fs.unlinkSync(p);
+                }
             } catch (e) { /* 忽略单个文件清理失败 */ }
         }
     };

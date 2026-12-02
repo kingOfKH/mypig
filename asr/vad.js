@@ -146,16 +146,25 @@ function splitByEnergy(samples) {
 }
 
 /**
- * 在长区间内部按「能量低谷」再切一刀：并集容易把相邻几句话连成 6~10s 的长段，
- * 既影响阅读，也让点句回听定位不准。低谷判定相对于该段自身语音电平，不依赖全局阈值。
+ * 在长区间内部按「句子边界」切分（v5.0.0）。
+ *
+ * 旧版（v4.x）用 360ms 静音就切一刀，中文说话的词间换气/思考停顿常有 300~500ms，
+ * 结果完整一句话被从中间截断，SenseVoice 看到半句 -> 识别错或幻觉。
+ * 新版只在「足够长的停顿」处切，并给每段 2~10s 的舒适区：
+ *   - 区间 <=10s：无论中间有无停顿都整段送入模型（短音频模型发挥最好的区间）；
+ *   - 区间 >10s：在 [起点+2s, 起点+10s] 窗口内找最长的静音段作为切点；
+ *     窗口内没有 >=600ms 的自然停顿时，退而在窗口内能量最低的一帧切开（兜底）。
+ * 10s 上限相对 config 的 12s 硬上限留了 2s 余量，配合 worker 的 200ms padding 仍不越界。
  */
 function splitAtValleys(samples, start, end) {
     const FRAME = 320;          // 20ms
-    const QUIET_FRAMES = 18;    // 连续 360ms 低于低谷线才切，避免把一句话切碎
-    const MIN_PIECE = 15;       // 切出来的碎片至少 300ms
+    const PAUSE_FRAMES = 30;    // 600ms 以上的静音才视为句子边界
+    const MIN_FRAMES = 100;     // 2s，切点搜索窗下沿
+    const MAX_FRAMES = 500;     // 10s，切点搜索窗上沿（留 2s 余量给硬上限与 padding）
 
     const n = Math.ceil((end - start) / FRAME);
-    if (n < 2) return [{ start, end }];
+    if (n <= MAX_FRAMES) return [{ start, end }];   // 舒适区内：整段识别，绝不从中间截断
+
     const levels = new Float32Array(n);
     for (let f = 0; f < n; f++) {
         const from = start + f * FRAME;
@@ -168,29 +177,50 @@ function splitAtValleys(samples, start, end) {
     const speech = sorted[Math.floor(sorted.length * 0.9)] || 0;
     const gate = Math.max(speech * 0.12, 0.002);
 
-    const cuts = [];
+    // 收集所有连续静音区间（相对本段语音电平的低谷线）
+    const pauses = [];
     let f = 0;
     while (f < n) {
         if (levels[f] >= gate) { f++; continue; }
         const begin = f;
         while (f < n && levels[f] < gate) f++;
-        if (f - begin >= QUIET_FRAMES) cuts.push(Math.floor((begin + f) / 2));
+        pauses.push({ begin, end: f, len: f - begin });
     }
-    if (cuts.length === 0) return [{ start, end }];
 
+    // 栈式切分：只处理 >10s 的区间，优先在最长停顿处切，保证每段落在舒适区
     const pieces = [];
-    let cursor = 0;
-    for (const c of cuts) {
-        if (c - cursor < MIN_PIECE) continue;
-        pieces.push({ start: start + cursor * FRAME, end: start + c * FRAME });
-        cursor = c;
+    const stack = [{ s: 0, e: n }];
+    while (stack.length) {
+        const { s, e } = stack.pop();
+        if (e - s <= MAX_FRAMES) {
+            pieces.push({ start: start + s * FRAME, end: start + e * FRAME });
+            continue;
+        }
+        const ws = s + MIN_FRAMES;
+        const we = Math.min(e, s + MAX_FRAMES);
+        let best = null;
+        for (const p of pauses) {
+            if (p.begin >= ws && p.end <= we && p.len >= PAUSE_FRAMES) {
+                if (!best || p.len > best.len) best = p;
+            }
+        }
+        let cut;
+        if (best) {
+            cut = Math.floor((best.begin + best.end) / 2);
+        } else {
+            // 整段>10s 却找不到 600ms 停顿：只能在窗口内最低能量帧切开（不可避免的兜底）
+            let minV = Infinity, minI = ws;
+            for (let i = ws; i < we; i++) {
+                if (levels[i] < minV) { minV = levels[i]; minI = i; }
+            }
+            cut = minI;
+        }
+        if (cut <= s || cut >= e) cut = Math.min(s + MAX_FRAMES, e - 1);
+        stack.push({ s: cut, e });
+        stack.push({ s, e: cut });
     }
-    if (pieces.length === 0) return [{ start, end }];
 
-    // 尾巴太短就并回上一句，避免为了切句把最后一点内容丢掉
-    const tailStart = start + cursor * FRAME;
-    if (end - tailStart >= MIN_PIECE * FRAME) pieces.push({ start: tailStart, end });
-    else pieces[pieces.length - 1].end = end;
+    pieces.sort((a, b) => a.start - b.start);
     return pieces;
 }
 

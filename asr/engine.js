@@ -35,7 +35,10 @@ function createSenseVoice(conf) {
                 modelConfig: {
                     senseVoice: {
                         model: conf.model,
-                        language: 'auto',
+                        // 中文通话强制锁定 zh：auto 模式下模型在短碎片上偶发输出
+                        // "The."/"Okay you." 等英文幻觉，zh 可压制。少量英文词（APP/C4）
+                        // 误转的代价远低于整段幻觉。语言可由 ASR_LANGUAGE 覆盖。
+                        language: process.env.ASR_LANGUAGE || 'zh',
                         useInverseTextNormalization: 1,
                     },
                     tokens: conf.tokens,

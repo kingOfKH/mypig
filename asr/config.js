@@ -21,7 +21,7 @@ module.exports = {
      * 识别管线版本：切段/增益/模型策略变化时递增。
      * 写进 transcript.json，服务重启时据此把旧版本结果自动重跑一遍。
      */
-    pipelineVersion: 'v4.9.1-echo-corr',
+    pipelineVersion: 'v5.1.0-zh-lock',
 
     /** Silero VAD：切成 <=12s 的短语音段，贴合 SenseVoice 的训练分布 */
     vad: {
@@ -36,10 +36,12 @@ module.exports = {
         windowSize: 512,
     },
 
-    /** SenseVoice int8（sherpa-onnx OfflineRecognizer） */
+    /** SenseVoice（sherpa-onnx OfflineRecognizer）
+     *  默认 int8（228MB，内存友好）；ASR_MODEL_FILE 可切到同目录其它精度权重做 A/B 对比，
+     *  例如 ASR_MODEL_FILE=model.fp32.onnx（约894MB，内存占用高，仅用于有充足内存的机器）。 */
     asr: {
         engine: process.env.ASR_ENGINE || 'sensevoice',
-        model: path.join(MODEL_DIR, 'sensevoice', 'model.int8.onnx'),
+        model: path.join(MODEL_DIR, 'sensevoice', process.env.ASR_MODEL_FILE || 'model.int8.onnx'),
         tokens: path.join(MODEL_DIR, 'sensevoice', 'tokens.txt'),
         numThreads: Number(process.env.ASR_THREADS || 2),
         provider: 'cpu',

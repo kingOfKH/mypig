@@ -27,6 +27,19 @@ const SAMPLE_RATE = config.sampleRate;
 /** 识别管线版本：切段/增益策略变化时递增，强制废弃旧的分段缓存与旧终稿 */
 const PIPELINE_VERSION = config.pipelineVersion;
 
+/**
+ * 识别时给每段前后各拼 200ms 相邻音频（v5.0.0）。
+ * 切点落在静音区，相邻 200ms 通常是静音或词的边界音，让模型看到完整的词首/词尾，
+ * 减少「词被切一半」导致的识别错误。时间轴仍按原段映射，padding 不写进结果。
+ * 段最长 10s + 前后各 0.2s = 10.4s，仍低于 config 的 12s 硬上限。
+ */
+const CONTEXT_PAD_SAMPLES = Math.round(0.2 * SAMPLE_RATE);
+function withContext(wave, startSample, len) {
+    const from = Math.max(0, startSample - CONTEXT_PAD_SAMPLES);
+    const to = Math.min(wave.length, startSample + len + CONTEXT_PAD_SAMPLES);
+    return wave.subarray(from, to);
+}
+
 /** 去掉标点/空白后比较，用于识别「同一句话被另一条轨的 AEC 残留重复识别」 */
 function normText(text) {
     return String(text || '').toLowerCase().replace(/[\s\p{P}\p{S}]/gu, '');
@@ -304,6 +317,44 @@ function mergeRepeats(list) {
     return out;
 }
 
+/**
+ * 展示层「说话轮次合并」（v5.0.0）：同一个人连续说的短句合成一条记录，解决「7分钟通话
+ * 却被拆成上百条」的冗余。纯文本层操作，不触碰任何送进模型的音频，因此对识别准确率零影响。
+ *
+ * 合并条件（同时满足）：
+ *   - 同一 speaker；
+ *   - 与前一条间隔 <= 2.5s（同一轮说话的自然停顿）；
+ *   - 合并后总时长 <= 20s、归一化字数 <= 120（「太长的除外」）。
+ * 每条记录保留 parts：合并前的原始切段，供客户端点句回听定位到细粒度。
+ */
+function composeTurns(list) {
+    const sorted = [...list].sort((a, b) => a.startMs - b.startMs || a.speaker.localeCompare(b.speaker));
+    const out = [];
+    for (const seg of sorted) {
+        const cur = {
+            ...seg,
+            parts: seg.parts ? [...seg.parts] : [
+                { speaker: seg.speaker, startMs: seg.startMs, endMs: seg.endMs, text: seg.text },
+            ],
+        };
+        const prev = out[out.length - 1];
+        if (prev && prev.speaker === cur.speaker) {
+            const gap = cur.startMs - prev.endMs;
+            const dur = cur.endMs - prev.startMs;
+            const len = normText(prev.text + cur.text).length;
+            // gap 允许小幅为负（AEC 残留造成的毫秒级重叠），但不接受明显重叠
+            if (gap >= -200 && gap <= 2500 && dur <= 20000 && len <= 120) {
+                prev.text = prev.text + cur.text;
+                prev.endMs = Math.max(prev.endMs, cur.endMs);
+                prev.parts.push(...cur.parts);
+                continue;
+            }
+        }
+        out.push(cur);
+    }
+    return out;
+}
+
 function argOf(name) {
     const i = process.argv.indexOf(name);
     return i >= 0 ? process.argv[i + 1] : '';
@@ -522,7 +573,9 @@ function main() {
                     } catch (e) { text = ''; }
                 }
                 if (!text) {
-                    const r = engine.transcribe(piece.samples);
+                    // 前后各拼 200ms 相邻音频，让模型看到完整词边界（时间轴仍按原段映射）
+                    const withCtx = withContext(cond.samples, piece.startSample, piece.samples.length);
+                    const r = engine.transcribe(withCtx);
                     text = (r.text || '').trim();
                     atomicWriteJson(cacheFile, { text, fp: fingerprint, at: Date.now() });
                 }
@@ -530,8 +583,10 @@ function main() {
                 // 纯标点/符号（"." "。"）是模型对噪声的输出，不是内容，直接丢弃
                 const norm = normText(text);
                 if (!norm) return;
-                // 短促的单个英文虚词（The / Yeah / Thank）基本都是噪声幻觉，中文通话里没有信息量
-                if (/^[a-z]{1,5}$/.test(norm) && piece.samples.length / SAMPLE_RATE < 2.5) return;
+                // 短促的单个英文虚词（The / Yeah / Thank / She / And）基本都是噪声幻觉，中文通话里没有信息量
+                if (/^[a-z]{1,6}$/.test(norm) && piece.samples.length / SAMPLE_RATE < 3.0) return;
+                // 中英混杂幻觉残片（And都没看 / She comes的 / C4谈 / Oh哦）：英文虚词混入中文的短碎片
+                if (/^(the|and|oh|yeah|she|comes|thank|what|with|here)/.test(norm) && norm.length <= 8 && piece.samples.length / SAMPLE_RATE < 2.5) return;
                 // 纯假名/谚文的短碎片（はい / で / あみ / 아）：环境音在 SenseVoice 上的典型幻觉
                 if (/^[\u3040-\u30ff\uac00-\ud7af]{1,4}$/.test(norm)) return;
                 // 记录该段在「原始（未增益）音频」上的电平，供双轨去重时判断哪条是串音
@@ -558,7 +613,9 @@ function main() {
     }
 
     // A/B 双轨各切各的，最后只按时间轴排序合并；绝不混音
-    const merged = mergeRepeats(dedupeEcho(segments, waves));
+    const deduped = mergeRepeats(dedupeEcho(segments, waves));
+    // 展示层说话轮次合并：同人连续短句合成一条（纯文本层，不影响识别准确率）
+    const merged = composeTurns(deduped);
     merged.sort((a, b) => a.startMs - b.startMs || a.speaker.localeCompare(b.speaker));
 
     atomicWriteJson(job.output, {
@@ -566,17 +623,18 @@ function main() {
         partial,
         engine: engine.name,
         pipeline: PIPELINE_VERSION,
-        vad: 'silero-v5+energy',
+        vad: 'silero-v5+energy-turns',
         sampleRate: SAMPLE_RATE,
         tracks: (job.tracks || []).map(t => ({
             speaker: t.speaker, complete: !!t.complete, durationMs: t.durationMs || 0,
         })),
         segments: merged.map((s) => ({
             speaker: s.speaker, startMs: s.startMs, endMs: s.endMs, text: s.text,
+            parts: s.parts,
         })),
         createdAt: Date.now(),
     });
-    console.log(`[asr] ${job.callId} 完成：${merged.length} 句${partial ? '（不完整）' : ''}`);
+    console.log(`[asr] ${job.callId} 完成：${merged.length} 句（原始 ${deduped.length} 段）${partial ? '（不完整）' : ''}`);
 }
 
 main();
